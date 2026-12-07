@@ -396,3 +396,101 @@ def test_group_override_cannot_bypass_incomplete_guard(make_config):
 
     assert decision.should_delete is False
     assert 'not completed' in decision.reasons[0].lower()
+
+
+def test_criteria_deletion_keeps_files_shared_with_kept_torrent(make_config, tmp_path):
+    """Two torrents at the same path: deleting the one that meets the criteria
+    must not delete the files the other (kept) torrent is still seeding."""
+    config = make_config()
+    save_dir = tmp_path / 'torrents'
+    save_dir.mkdir()
+    shared_file = save_dir / 'album.flac'
+    shared_file.write_bytes(b'X' * 1024)
+
+    expired = FakeTorrent('hold', 'expired-twin', str(save_dir), OLD_ENOUGH, 5.0)
+    # Still downloading, so it never meets the criteria and must keep its data
+    kept = FakeTorrent('hkept', 'kept-twin', str(save_dir), OLD_ENOUGH, 5.0, amount_left=512)
+    client = FakeQbtClient(
+        [expired, kept],
+        {'hold': [FakeTorrentFile('album.flac')], 'hkept': [FakeTorrentFile('album.flac')]},
+    )
+
+    stats = run(config, client)
+
+    assert client.deleted == ['hold']
+    assert client.delete_files_by_hash['hold'] is False, "Shared files must not be deleted"
+    assert shared_file.exists()
+    assert stats.torrents_deleted == 1
+    assert stats.space_freed_criteria_bytes == 0
+    assert stats.deleted_torrents == ['[shared files kept] expired-twin']
+
+
+def test_criteria_twins_both_expiring_free_files_once(make_config, tmp_path):
+    """When every torrent referencing the files is deleted, the last one
+    deletes the files, so nothing is leaked."""
+    config = make_config()
+    save_dir = tmp_path / 'torrents'
+    save_dir.mkdir()
+    (save_dir / 'album.flac').write_bytes(b'X' * 1024)
+
+    first = FakeTorrent('h1', 'twin-1', str(save_dir), OLD_ENOUGH, 5.0)
+    second = FakeTorrent('h2', 'twin-2', str(save_dir), OLD_ENOUGH, 5.0)
+    client = FakeQbtClient(
+        [first, second],
+        {'h1': [FakeTorrentFile('album.flac')], 'h2': [FakeTorrentFile('album.flac')]},
+    )
+
+    stats = run(config, client)
+
+    assert client.deleted == ['h1', 'h2']
+    assert client.delete_files_by_hash == {'h1': False, 'h2': True}
+    assert stats.torrents_deleted == 2
+
+
+def test_criteria_partial_overlap_removes_unshared_files(make_config, tmp_path):
+    """Only the files another torrent uses are kept; the rest are unlinked."""
+    config = make_config()
+    save_dir = tmp_path / 'torrents'
+    save_dir.mkdir()
+    shared_file = save_dir / 'movie.mkv'
+    shared_file.write_bytes(b'X' * 1024)
+    extra_file = save_dir / 'sample.mkv'
+    extra_file.write_bytes(b'Y' * 512)
+
+    expired = FakeTorrent('hold', 'expired', str(save_dir), OLD_ENOUGH, 5.0)
+    kept = FakeTorrent('hkept', 'kept', str(save_dir), OLD_ENOUGH, 5.0, amount_left=512)
+    client = FakeQbtClient(
+        [expired, kept],
+        {
+            'hold': [FakeTorrentFile('movie.mkv'), FakeTorrentFile('sample.mkv')],
+            'hkept': [FakeTorrentFile('movie.mkv')],
+        },
+    )
+
+    stats = run(config, client)
+
+    assert client.delete_files_by_hash['hold'] is False
+    assert shared_file.exists()
+    assert not extra_file.exists()
+    assert stats.space_freed_criteria_bytes == 512
+
+
+def test_unlistable_torrent_blocks_criteria_deletions(make_config, tmp_path):
+    """If any torrent's file list is unavailable, shared files can't be ruled
+    out, so criteria deletions are skipped for this run."""
+    config = make_config()
+    save_dir = tmp_path / 'torrents'
+    save_dir.mkdir()
+    (save_dir / 'movie.mkv').write_bytes(b'X' * 1024)
+
+    expired = FakeTorrent('hold', 'expired', str(save_dir), OLD_ENOUGH, 5.0)
+    unlistable = FakeTorrent('hbroken', 'broken', str(save_dir), 1000, 0.1)
+    client = FakeQbtClient(
+        [expired, unlistable],
+        {'hold': [FakeTorrentFile('movie.mkv')]},  # no entry for 'hbroken' -> KeyError
+    )
+
+    stats = run(config, client)
+
+    assert client.deleted == []
+    assert stats.torrents_deleted == 0

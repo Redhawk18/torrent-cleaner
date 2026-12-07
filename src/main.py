@@ -294,6 +294,12 @@ def run_workflow(config: Config, qbt_client: QBittorrentClient, file_analyzer: F
     logger.info("Building torrent groups for stat aggregation...")
     inode_to_torrents = defaultdict(set)
     torrent_hash_to_torrent = {t.hash: t for t in torrents}
+    # Every resolved file path -> the torrents that reference it. Two torrents
+    # can point at the very same files (the same release added twice, or a
+    # cross-seed injected at the original's path); deleting one of them with
+    # its files would leave the other with no data.
+    path_refs = defaultdict(set)
+    unlisted_torrents = 0
 
     for torrent in torrents:
         try:
@@ -302,11 +308,23 @@ def run_workflow(config: Config, qbt_client: QBittorrentClient, file_analyzer: F
 
             for tf in torrent_files:
                 file_path = save_path / tf.name
+                path_refs[os.path.realpath(str(file_path))].add(torrent.hash)
                 if file_path.exists():
                     inode = os.stat(file_path).st_ino
                     inode_to_torrents[inode].add(torrent.hash)
         except Exception as e:
+            unlisted_torrents += 1
             logger.warning(f"Could not get file info for torrent {torrent.name}: {e}")
+
+    # Torrents removed by the criteria pass below; their paths stop counting
+    # as referenced
+    removed_hashes = set()
+
+    def referenced_elsewhere(path: str, torrent_hash: str) -> bool:
+        return any(
+            other != torrent_hash and other not in removed_hashes
+            for other in path_refs.get(os.path.realpath(path), ())
+        )
 
     # Build torrent groups (torrents sharing at least one file)
     torrent_to_group = {}
@@ -497,19 +515,55 @@ def run_workflow(config: Config, qbt_client: QBittorrentClient, file_analyzer: F
                 stats.torrents_kept += 1
                 continue
 
-            logger.info(f"  Deleting torrent (meets criteria, no media files linked to media library)")
+            if unlisted_torrents:
+                # Without every torrent's file list, shared files can't be
+                # ruled out - keep everything and let the next run retry
+                logger.warning(
+                    f"  Keeping torrent (file lists unavailable for {unlisted_torrents} torrent(s), "
+                    f"so shared files cannot be ruled out)"
+                )
+                stats.torrents_kept += 1
+                stats.torrents_kept_file_errors += 1
+                continue
 
-            freed = space_accountant.estimate_freed(file_paths)
+            # Same rule as the dead tracker pass: removing the torrent ENTRY is
+            # always data-safe, removing files another torrent still uses is
+            # not. qBt's delete is all-or-nothing, so when anything is shared
+            # remove the entry only and unlink the unshared leftovers directly.
+            shared = [p for p in file_paths if referenced_elsewhere(p, torrent_hash)]
+            delete_files = not shared
+            unshared = []
+            if shared:
+                unshared = [p for p in file_paths if not referenced_elsewhere(p, torrent_hash)]
+                logger.info(
+                    f"  Deleting torrent (meets criteria), keeping {len(shared)} file(s) "
+                    f"used by other torrents"
+                    + (f", removing {len(unshared)} unshared file(s)" if unshared else "")
+                )
+            else:
+                logger.info(f"  Deleting torrent (meets criteria, no media files linked to media library)")
+
+            if delete_files:
+                freed = space_accountant.estimate_freed(file_paths)
+            elif unshared:
+                freed = space_accountant.estimate_freed(unshared)
+            else:
+                freed = 0
             success = torrent_cleaner.delete_torrent(
                 torrent_hash,
                 torrent_name,
-                delete_files=True
+                delete_files=delete_files
             )
 
             if success:
+                if unshared:
+                    _remove_unshared_files(unshared, save_path, config.dry_run)
+                removed_hashes.add(torrent_hash)
                 stats.torrents_deleted += 1
                 stats.space_freed_criteria_bytes += freed
-                stats.deleted_torrents.append(torrent_name)
+                stats.deleted_torrents.append(
+                    torrent_name if delete_files else f"[shared files kept] {torrent_name}"
+                )
 
                 reason_key = f"age={deletion_check.stats.age}, ratio={deletion_check.stats.ratio:.2f}"
                 stats.deletion_reasons[reason_key] = stats.deletion_reasons.get(reason_key, 0) + 1
