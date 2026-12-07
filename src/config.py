@@ -26,6 +26,11 @@ class Config:
         self.torrent_dir = Path(os.getenv('TORRENT_DIR', '/data/torrents'))
         self.media_library_dir = Path(os.getenv('MEDIA_LIBRARY_DIR', '/data/media'))
 
+        # Torrents saved under any of these paths (comma-separated) are never
+        # deleted or hardlink-fixed, e.g. your own uploads. They still count
+        # as references when deciding whether shared files may be deleted.
+        self.exclude_paths = self._parse_exclude_paths(os.getenv('EXCLUDE_PATHS', ''))
+
         self.deletion_rules = self._parse_deletion_criteria(
             os.getenv('DELETION_CRITERIA', '30d 2.0')
         )
@@ -91,6 +96,27 @@ class Config:
         if not extensions:
             raise ValueError("MEDIA_EXTENSIONS must contain at least one extension")
         return extensions
+
+    @staticmethod
+    def _parse_exclude_paths(raw: str) -> List[str]:
+        """Parse comma-separated EXCLUDE_PATHS into normalised absolute paths."""
+        paths = []
+        for part in raw.split(','):
+            part = part.strip()
+            if not part:
+                continue
+            if not os.path.isabs(part):
+                raise ValueError(f"EXCLUDE_PATHS entries must be absolute paths, got: '{part}'")
+            paths.append(os.path.normpath(part))
+        return paths
+
+    def is_excluded(self, save_path) -> bool:
+        """True when save_path is one of EXCLUDE_PATHS or inside one."""
+        path = os.path.normpath(str(save_path))
+        return any(
+            path == excluded or path.startswith(excluded.rstrip(os.sep) + os.sep)
+            for excluded in self.exclude_paths
+        )
 
     def _get_required(self, key: str) -> str:
         """Get required environment variable or raise error."""
@@ -240,6 +266,7 @@ class Config:
             f"  qbt_host={self.qbt_host}:{self.qbt_port}\n"
             f"  torrent_dir={self.torrent_dir}\n"
             f"  media_library_dir={self.media_library_dir}\n"
+            f"  exclude_paths={','.join(self.exclude_paths) or 'none'}\n"
             f"  deletion_rules={self.format_deletion_rules(self.deletion_rules)}\n"
             f"  dry_run={self.dry_run}\n"
             f"  fix_hardlinks={self.fix_hardlinks}\n"

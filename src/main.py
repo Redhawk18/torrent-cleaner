@@ -180,9 +180,12 @@ def run_workflow(config: Config, qbt_client: QBittorrentClient, file_analyzer: F
         if not config.dead_tracker_messages:
             logger.warning("DELETE_DEAD_TRACKERS is enabled but DEAD_TRACKER_MESSAGES is empty - no torrents will match")
         logger.info("Checking for dead tracker torrents...")
+        # Excluded torrents are never deleted, but they stay in `torrents` so
+        # their files still count as referenced by a survivor below
         dead_torrents = [
             t for t in torrents
-            if is_dead_tracker_torrent(qbt_client, t, config.dead_tracker_messages)
+            if not config.is_excluded(t.save_path)
+            and is_dead_tracker_torrent(qbt_client, t, config.dead_tracker_messages)
         ]
 
         # Cross-seeds can share a dead torrent's files: another torrent added at
@@ -380,6 +383,12 @@ def run_workflow(config: Config, qbt_client: QBittorrentClient, file_analyzer: F
             deletion_check = torrent_cleaner.should_delete_torrent(torrent)
 
         logger.info(f"  Deletion check: {', '.join(deletion_check.reasons)}")
+
+        if config.is_excluded(save_path):
+            logger.info(f"  Keeping torrent (save path is under EXCLUDE_PATHS)")
+            stats.torrents_kept += 1
+            stats.torrents_kept_excluded += 1
+            continue
 
         # Skip incomplete torrents (no files to process)
         if deletion_check.stats.seeding_time_seconds is None:
@@ -665,6 +674,7 @@ def main() -> int:
         logger.info(f"  - Kept (hardlinks fixed): {stats.torrents_kept_hardlinks_fixed}")
         logger.info(f"  - Kept (hardlink failures): {stats.torrents_kept_hardlink_failures}")
         logger.info(f"  - Kept (file errors): {stats.torrents_kept_file_errors}")
+        logger.info(f"  - Kept (excluded path): {stats.torrents_kept_excluded}")
         if stats.deletions_skipped_cap:
             logger.warning(
                 f"Deletions skipped (MAX_DELETIONS_PER_RUN={config.max_deletions_per_run} reached): "

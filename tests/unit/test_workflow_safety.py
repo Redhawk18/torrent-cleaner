@@ -494,3 +494,64 @@ def test_unlistable_torrent_blocks_criteria_deletions(make_config, tmp_path):
 
     assert client.deleted == []
     assert stats.torrents_deleted == 0
+
+
+def test_excluded_torrent_is_never_deleted_or_fixed(make_config, tmp_path):
+    """A torrent under EXCLUDE_PATHS is kept even when it meets the criteria,
+    and the hardlink fixer never touches (or pauses) it."""
+    uploads = tmp_path / 'uploads'
+    uploads.mkdir()
+    (uploads / 'album.flac').write_bytes(b'X' * 1024)
+    config = make_config(EXCLUDE_PATHS=str(uploads))
+
+    torrent = FakeTorrent('hup', 'my-upload', str(uploads), OLD_ENOUGH, 5.0)
+    client = FakeQbtClient([torrent], {'hup': [FakeTorrentFile('album.flac')]})
+
+    stats = run(config, client)
+
+    assert client.deleted == []
+    assert client.paused == []
+    assert (uploads / 'album.flac').exists()
+    assert stats.torrents_kept_excluded == 1
+    assert stats.torrents_deleted == 0
+
+
+def test_excluded_dead_torrent_kept_and_protects_shared_files(make_config, tmp_path):
+    """An excluded torrent is skipped by the dead tracker pass and still counts
+    as a survivor, so a dead twin at the same path keeps its files."""
+    uploads = tmp_path / 'uploads'
+    uploads.mkdir()
+    shared_file = uploads / 'album.flac'
+    shared_file.write_bytes(b'X' * 1024)
+    config = make_config(EXCLUDE_PATHS=str(uploads), **DEAD_ENV)
+
+    excluded = FakeTorrent('hup', 'my-upload', str(uploads), 1000, 0.1)
+    twin = FakeTorrent('htwin', 'dead-twin', str(uploads.parent), 1000, 0.1)
+    client = FakeQbtClient(
+        [excluded, twin],
+        {'hup': [FakeTorrentFile('album.flac')], 'htwin': [FakeTorrentFile('uploads/album.flac')]},
+        trackers_by_hash={'hup': DEAD_TRACKERS, 'htwin': DEAD_TRACKERS},
+    )
+
+    run(config, client)
+
+    assert 'hup' not in client.deleted
+    assert client.deleted == ['htwin']
+    assert client.delete_files_by_hash['htwin'] is False
+    assert shared_file.exists()
+
+
+def test_exclude_paths_does_not_match_sibling_prefix(make_config, tmp_path):
+    """EXCLUDE_PATHS=/x/up must not exclude /x/uploads."""
+    config = make_config(EXCLUDE_PATHS=f"{tmp_path / 'up'}, {tmp_path / 'other'}/")
+
+    assert config.is_excluded(tmp_path / 'up')
+    assert config.is_excluded(tmp_path / 'up' / 'album')
+    assert config.is_excluded(tmp_path / 'other' / 'x')
+    assert not config.is_excluded(tmp_path / 'uploads')
+    assert not config.is_excluded(tmp_path)
+
+
+def test_exclude_paths_rejects_relative_entries(make_config):
+    with pytest.raises(ValueError, match='EXCLUDE_PATHS'):
+        make_config(EXCLUDE_PATHS='uploads')
