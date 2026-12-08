@@ -99,7 +99,11 @@ class Config:
 
     @staticmethod
     def _parse_exclude_paths(raw: str) -> List[str]:
-        """Parse comma-separated EXCLUDE_PATHS into normalised absolute paths."""
+        """Parse comma-separated EXCLUDE_PATHS into resolved absolute paths.
+
+        Entries are resolved with realpath so they match whether they name the
+        real directory or a PATH_ALIASES symlink to it.
+        """
         paths = []
         for part in raw.split(','):
             part = part.strip()
@@ -107,12 +111,12 @@ class Config:
                 continue
             if not os.path.isabs(part):
                 raise ValueError(f"EXCLUDE_PATHS entries must be absolute paths, got: '{part}'")
-            paths.append(os.path.normpath(part))
+            paths.append(os.path.realpath(part))
         return paths
 
     def is_excluded(self, save_path) -> bool:
         """True when save_path is one of EXCLUDE_PATHS or inside one."""
-        path = os.path.normpath(str(save_path))
+        path = os.path.realpath(str(save_path))
         return any(
             path == excluded or path.startswith(excluded.rstrip(os.sep) + os.sep)
             for excluded in self.exclude_paths

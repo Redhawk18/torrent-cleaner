@@ -555,3 +555,24 @@ def test_exclude_paths_does_not_match_sibling_prefix(make_config, tmp_path):
 def test_exclude_paths_rejects_relative_entries(make_config):
     with pytest.raises(ValueError, match='EXCLUDE_PATHS'):
         make_config(EXCLUDE_PATHS='uploads')
+
+
+def test_exclude_paths_matches_through_symlinked_save_path(make_config, tmp_path):
+    """EXCLUDE_PATHS must match whether it names the real path or the
+    PATH_ALIASES symlink that qBittorrent reports."""
+    real = tmp_path / 'data' / 'torrents' / 'downloads'
+    (real / 'uploads').mkdir(parents=True)
+    (real / 'uploads' / 'album.flac').write_bytes(b'X' * 1024)
+    alias = tmp_path / 'downloads'  # like PATH_ALIASES=/downloads=/data/torrents/downloads
+    alias.symlink_to(real)
+
+    config = make_config(EXCLUDE_PATHS=str(real / 'uploads'))
+    torrent = FakeTorrent('hup', 'my-upload', str(alias / 'uploads'), OLD_ENOUGH, 5.0)
+    client = FakeQbtClient([torrent], {'hup': [FakeTorrentFile('album.flac')]})
+
+    stats = run(config, client)
+
+    assert client.deleted == []
+    assert stats.torrents_kept_excluded == 1
+    # And the other way round: the alias in EXCLUDE_PATHS, the real path reported
+    assert make_config(EXCLUDE_PATHS=str(alias / 'uploads')).is_excluded(real / 'uploads')
